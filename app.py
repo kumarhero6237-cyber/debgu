@@ -5,6 +5,8 @@ BGMI ID Info API  (Rooter shop /validate endpoint, guest-token first)
   /api/bgmi?uid=<UID>             -> {"success":true,"username":...}
   /api/bgmi?uid=<UID>&debug=1&key=<DEBUG_KEY>   -> + step-by-step trace
   /api/debug?uid=<UID>&key=<DEBUG_KEY>          -> trace + env + connectivity
+  /api/swag?uid=<UID>             -> TEMP TESTING: swag.gg se username (Rooter se alag)
+  /api/swag?uid=<UID>&debug=1&key=<DEBUG_KEY>   -> + step-by-step trace
   /health
 
 Flow
@@ -19,6 +21,8 @@ Env vars (Vercel > Settings > Environment Variables)
   DEVICE_ID      -> OPTIONAL, fixed UUID. Na ho to ek random UUID per instance
   PRODUCT_ID / SELLER_ID / VARIATION_ID -> OPTIONAL, defaults neeche hain
   LOG_LEVEL      -> DEBUG / INFO / WARNING
+  SWAG_TOKEN     -> /api/swag ke liye. swag.gg login ka accessToken (Bearer ke bina). 24h me expire
+  SWAG_ENTITY_ID -> OPTIONAL, BGMI entityId (default neeche hai)
 """
 
 import base64
@@ -364,6 +368,122 @@ def check_host(url):
 
 
 # ======================================================================
+# SWAG.GG  (TEMP testing endpoint - Rooter flow ko bilkul nahi chhedta)
+#   POST https://api.swag.gg/api/v1/orchestration/entity-user-details
+#   body: {"entityUserId": <UID>, "provider": "BGMI", "entityId": <BGMI entity>}
+#   resp: {"success":true,"data":{"entityUserId":..,"entityUsername":"..."}}
+#   Auth: Bearer accessToken (login zaroori, guest nahi) -> env SWAG_TOKEN
+# ======================================================================
+SWAG_API = "https://api.swag.gg/api/v1/orchestration/entity-user-details"
+SWAG_ORIGIN = "https://www.swag.gg"
+SWAG_ENTITY_ID = os.environ.get("SWAG_ENTITY_ID", "aff769de-b2df-4b62-9b55-3840891f6456")
+SWAG_CACHE = {}          # uid -> {"data":..., "timestamp":...}
+
+
+def get_swag_token(trace):
+    raw = (os.environ.get("SWAG_TOKEN") or "").strip()
+    if raw.lower().startswith("bearer "):
+        raw = raw[7:].strip()
+    if not raw:
+        trace.add("swag.token", False, error="SWAG_TOKEN env var set nahi hai")
+        return None
+    c = jwt_claims(raw)
+    exp_in = int(c["exp"] - time.time()) if "exp" in c else None
+    if exp_in is not None and exp_in <= 0:
+        trace.add("swag.token", False, token=mask(raw), expired=True,
+                  error="SWAG_TOKEN expire ho gaya - swag.gg pe dobara login karke naya token daalo")
+        return None
+    trace.add("swag.token", True, token=mask(raw), exp_in_s=exp_in)
+    return raw
+
+
+def fetch_swag_username(uid, trace):
+    """Return (username, state). state: ok | invalid_player | auth_failed | error"""
+    token = get_swag_token(trace)
+    if not token:
+        return None, "auth_failed"
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9,hi;q=0.8",
+        "User-Agent": UA,
+        "Origin": SWAG_ORIGIN,
+        "Referer": SWAG_ORIGIN + "/",
+    }
+    body = {"entityUserId": uid, "provider": "BGMI", "entityId": SWAG_ENTITY_ID}
+
+    def post():
+        return requests.post(SWAG_API, headers=headers, json=body, timeout=15)
+
+    try:
+        resp = post()
+        if resp.status_code >= 500:
+            trace.add("swag.upstream_error", False, status=resp.status_code, error=api_error(resp))
+            time.sleep(1.5)
+            resp = post()
+
+        blocked = looks_blocked(resp)
+        if resp.status_code in (401, 403):
+            trace.add("swag.validate", False, status=resp.status_code,
+                      blocked_hints=blocked or None, error=api_error(resp))
+            return None, "auth_failed"
+
+        try:
+            data = resp.json()
+        except Exception as e:
+            trace.add("swag.validate", False, status=resp.status_code,
+                      error=f"JSON nahi hai: {e}", body_preview=snippet(resp.text))
+            return None, "error"
+
+        inner = data.get("data") if isinstance(data, dict) else None
+        username = inner.get("entityUsername") if isinstance(inner, dict) else None
+        if resp.status_code == 200 and data.get("success") and username:
+            trace.add("swag.validate", True, status=resp.status_code, username=username)
+            return username, "ok"
+
+        # 4xx + koi username nahi -> most likely player ID galat
+        state = "invalid_player" if resp.status_code in (400, 404, 422) else "error"
+        trace.add("swag.validate", False, status=resp.status_code,
+                  blocked_hints=blocked or None,
+                  error="username nahi mila (player ID galat ya response shape badla)",
+                  raw=snippet(json.dumps(data), 300))
+        return None, state
+    except Exception as e:
+        trace.add("swag.exception", False, error=f"{type(e).__name__}: {e}")
+        return None, "error"
+
+
+def get_swag_player_info(uid, trace, use_cache=True):
+    now = time.time()
+    if use_cache and uid in SWAG_CACHE and now - SWAG_CACHE[uid]["timestamp"] < CACHE_TTL:
+        trace.add("swag.cache.hit", True, uid=uid)
+        return SWAG_CACHE[uid]["data"], 200
+    trace.add("swag.cache.miss", True, uid=uid)
+
+    username, state = fetch_swag_username(uid, trace)
+    if username:
+        result = {"success": True, "username": username, "uid": uid,
+                  "server": "BGMI", "region": "India", "source": "swag"}
+        SWAG_CACHE[uid] = {"data": result, "timestamp": now}
+        return result, 200
+
+    if state == "invalid_player":
+        return {"success": False, "uid": uid, "source": "swag",
+                "error": "Player ID invalid ya nahi mila"}, 404
+
+    fail = trace.first_failure()
+    return {
+        "success": False, "uid": uid, "source": "swag",
+        "error": "Username fetch nahi ho paya (swag)",
+        "reason": fail.get("error") if fail else "unknown",
+        "failed_step": fail["step"] if fail else None,
+        "hint": "Debug ke liye &debug=1&key=<DEBUG_KEY> lagao",
+    }, 401 if state == "auth_failed" else 502
+
+
+# ======================================================================
 # Routes
 # ======================================================================
 @app.route("/")
@@ -392,6 +512,27 @@ def bgmi_info():
 
     trace = Trace()
     data, status = get_player_info(uid, trace, use_cache=not want_debug)
+    if want_debug:
+        data = dict(data)
+        data["debug"] = trace.to_dict()
+    return jsonify(data), status
+
+
+@app.route("/api/swag", methods=["GET"])
+def swag_info():
+    """TEMP testing endpoint: swag.gg se username. /api/bgmi (Rooter) untouched."""
+    uid = (request.args.get("uid") or "").strip()
+    if not uid:
+        return jsonify({"success": False, "error": "Missing 'uid' parameter"}), 400
+    if not uid.isdigit() or len(uid) > 15:
+        return jsonify({"success": False, "error": "UID must be numeric"}), 400
+
+    want_debug = request.args.get("debug") in ("1", "true", "yes")
+    if want_debug and not debug_allowed():
+        return jsonify({"success": False, "error": "Debug band hai ya key galat hai"}), 403
+
+    trace = Trace()
+    data, status = get_swag_player_info(uid, trace, use_cache=not want_debug)
     if want_debug:
         data = dict(data)
         data["debug"] = trace.to_dict()
