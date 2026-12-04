@@ -15,7 +15,7 @@ Flow
 
 Env vars (Vercel > Settings > Environment Variables)
   DEBUG_KEY      -> debug endpoints is key ke bina band rahenge (set karna zaroori)
-  ROOTER_TOKEN   -> OPTIONAL static fallback. accessToken ya poori user_auth cookie value\n  TOKEN_ADMIN_KEY -> Required secret to access /token and /auth/* management endpoints\n  ROOTER_AUTHORIZATION / ROOTER_SMS_TOKEN -> OTP login app credentials from authorized config\n  UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN -> persistent token storage on Vercel\n  ROOTER_REFRESH_URL -> OPTIONAL only after verifying provider refresh endpoint and payload
+  ROOTER_TOKEN   -> OPTIONAL static fallback. accessToken ya poori user_auth cookie value\n  TOKEN_ADMIN_KEY -> Required secret to access /token and /auth/* management endpoints\n  ROOTER_AUTHORIZATION / ROOTER_SMS_TOKEN -> OPTIONAL, set na ho to bina inke hi request jayegi\n  UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN -> persistent token storage on Vercel\n  ROOTER_REFRESH_URL -> OPTIONAL only after verifying provider refresh endpoint and payload
   DEVICE_ID      -> OPTIONAL, fixed UUID. Na ho to ek random UUID per instance
   PRODUCT_ID / SELLER_ID / VARIATION_ID -> OPTIONAL, defaults neeche hain
   LOG_LEVEL      -> DEBUG / INFO / WARNING
@@ -575,20 +575,25 @@ def token_page():
     async function status(){let r=await fetch('/auth/status');document.getElementById('r').textContent=JSON.stringify(await r.json(),null,2);}
     </script></body></html>"""
 
+def auth_headers():
+    h = {"Content-Type": "application/json", "Origin": ORIGIN,
+         "Referer": REFERER, "User-Agent": UA}
+    if ROOTER_AUTHORIZATION:  # optional
+        h["Authorization"] = ROOTER_AUTHORIZATION
+    return h
+
 @app.route("/auth/request-otp", methods=["POST"])
 def request_otp():
-    if not ROOTER_AUTHORIZATION or not ROOTER_SMS_TOKEN:
-        return jsonify({"success": False, "error": "Deployment env mein ROOTER_AUTHORIZATION aur ROOTER_SMS_TOKEN configure karein"}), 503
     body = request.get_json(silent=True) or {}
     mobile = re.sub(r"\D", "", str(body.get("mobile", "")))
     if len(mobile) != 10:
         return jsonify({"success": False, "error": "10-digit Indian mobile number required"}), 400
     try:
+        otp_body = {"countryCode": "IN", "mobile": "+91" + mobile}
+        if ROOTER_SMS_TOKEN:
+            otp_body["smsToken"] = ROOTER_SMS_TOKEN
         r = requests.post("https://auth.rooter.io/auth/otp",
-            headers={"Authorization": ROOTER_AUTHORIZATION, "Content-Type": "application/json",
-                     "Origin": ORIGIN, "Referer": REFERER, "User-Agent": UA},
-            json={"countryCode": "IN", "mobile": "+91" + mobile, "smsToken": ROOTER_SMS_TOKEN},
-            timeout=15)
+            headers=auth_headers(), json=otp_body, timeout=15)
         try: data = r.json()
         except Exception: data = {"message": snippet(r.text)}
         if r.status_code != 200 or not data.get("otpTxnId"):
@@ -599,8 +604,6 @@ def request_otp():
 
 @app.route("/auth/verify-otp", methods=["POST"])
 def verify_otp():
-    if not ROOTER_AUTHORIZATION:
-        return jsonify({"success": False, "error": "ROOTER_AUTHORIZATION configure nahi hai"}), 503
     body = request.get_json(silent=True) or {}
     mobile = re.sub(r"\D", "", str(body.get("mobile", "")))
     otp = re.sub(r"\D", "", str(body.get("otp", "")))
@@ -612,9 +615,7 @@ def verify_otp():
                "thirdPartyCampaign": json.dumps({"campaign":"","source":"google-play","medium":"organic"})}
     try:
         r = requests.post("https://auth.rooter.io/auth/login",
-            headers={"Authorization": ROOTER_AUTHORIZATION, "Content-Type": "application/json",
-                     "Origin": ORIGIN, "Referer": REFERER, "User-Agent": UA},
-            json=payload, timeout=15)
+            headers=auth_headers(), json=payload, timeout=15)
         try: data = r.json()
         except Exception: data = {"message": snippet(r.text)}
         if r.status_code != 200 or not data.get("accessToken"):
