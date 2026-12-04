@@ -15,7 +15,7 @@ Flow
 
 Env vars (Vercel > Settings > Environment Variables)
   DEBUG_KEY      -> debug endpoints is key ke bina band rahenge (set karna zaroori)
-  ROOTER_TOKEN   -> OPTIONAL fallback. accessToken ya poori user_auth cookie value
+  ROOTER_TOKEN   -> OPTIONAL static fallback. accessToken ya poori user_auth cookie value\n  TOKEN_ADMIN_KEY -> Required secret to access /token and /auth/* management endpoints\n  ROOTER_AUTHORIZATION / ROOTER_SMS_TOKEN -> OTP login app credentials from authorized config\n  UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN -> persistent token storage on Vercel\n  ROOTER_REFRESH_URL -> OPTIONAL only after verifying provider refresh endpoint and payload
   DEVICE_ID      -> OPTIONAL, fixed UUID. Na ho to ek random UUID per instance
   PRODUCT_ID / SELLER_ID / VARIATION_ID -> OPTIONAL, defaults neeche hain
   LOG_LEVEL      -> DEBUG / INFO / WARNING
@@ -25,10 +25,12 @@ import base64
 import json
 import logging
 import os
+import re
 import sys
 import time
 import traceback
 import uuid
+import threading
 from urllib.parse import unquote
 
 import requests
@@ -54,12 +56,137 @@ REFERER = "https://shop.rooter.gg/"
 VALIDATE_URL = "https://shop.rooter.io/v1/users/games/BGMI/validate"
 
 # BGMI UC product ke IDs (HAR se). Product badle to env var se override karo.
-PRODUCT_ID = os.environ.get("PRODUCT_ID", "68b68cd040686941011133fd")
-SELLER_ID = os.environ.get("SELLER_ID", "68b674c47b5553796f3f2035")
-VARIATION_ID = os.environ.get("VARIATION_ID", "68b68cd04068694101113403")
+PRODUCT_ID = os.environ.get("PRODUCT_ID", '68b68cd040686941011133fd')
+SELLER_ID = os.environ.get("SELLER_ID", '698af79cc2a96d9900a07b15')
+VARIATION_ID = os.environ.get("VARIATION_ID", '6a2786b0daa39ecce9c6f1d4')
+
+# Captured demo/test account credentials from the user's HAR.
+# This is intentionally a code-level fallback as requested; replace it when expired.
+CAPTURED_ROOTER_TOKEN = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VySWQiOjIxMDUyMTk1OTEsInNJZCI6ImY1YTc3NjJjLTI2MTUtNDVhNy1iZjczLWQyY2VlMGU4NWNhOCIsInJvbGVzIjpbXSwiZGV2aWNlIjoid2ViIiwic2ZDcmVhdGVkQXQiOjE3OTU0MzMzMDgsImlzVmVyaWZpZWQiOnRydWUsInVzZXJSb2xlcyI6e30sImlhdCI6MTc5NjQwNDUxOCwiZXhwIjoxODAwMjkyNTE4fQ.B6gnTeFkrwV4lkPR-ww2LH-0YoWGof8B0gYNzH3ar5M'
+CAPTURED_CLIENT_ID = '6fb8b920-e4d5-11f1-a8d6-5378dcffd5bd'
+CAPTURED_DEVICE_ID = '477ab490-f006-11f1-8564-13f4587c9f6f'
 
 DEBUG_KEY = os.environ.get("DEBUG_KEY")
-DEVICE_ID = os.environ.get("DEVICE_ID") or str(uuid.uuid1())
+
+TOKEN_ADMIN_KEY = os.environ.get("TOKEN_ADMIN_KEY", "")
+ROOTER_AUTHORIZATION = os.environ.get("ROOTER_AUTHORIZATION", "").strip()
+ROOTER_SMS_TOKEN = os.environ.get("ROOTER_SMS_TOKEN", "").strip()
+UPSTASH_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
+UPSTASH_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
+TOKEN_KEY = os.environ.get("ROOTER_TOKEN_STORE_KEY", "bgmi:rooter:auth")
+TOKEN_LOCK = threading.Lock()
+TOKEN_MEMORY = {}
+
+def _redis_command(*parts):
+    if not (UPSTASH_URL and UPSTASH_TOKEN):
+        return None
+    try:
+        r = requests.post(UPSTASH_URL, json=list(parts),
+            headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"}, timeout=8)
+        r.raise_for_status()
+        return r.json().get("result")
+    except Exception as exc:
+        log.warning("Token store unavailable: %s", type(exc).__name__)
+        return None
+
+def save_auth_tokens(payload):
+    record = {
+        "accessToken": payload.get("accessToken"),
+        "refreshToken": payload.get("refreshToken"),
+        "atExp": payload.get("atExp"),
+        "rtExp": payload.get("rtExp"),
+        "savedAt": int(time.time()),
+        "tokenType": payload.get("tokenType", "Bearer"),
+    }
+    if not record["accessToken"]:
+        raise ValueError("Login response mein accessToken missing hai")
+    encoded = json.dumps(record, separators=(",", ":"))
+    with TOKEN_LOCK:
+        TOKEN_MEMORY.update(record)
+    _redis_command("SET", TOKEN_KEY, encoded)
+    return record
+
+def load_auth_tokens():
+    raw = _redis_command("GET", TOKEN_KEY)
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+            if data.get("accessToken"):
+                with TOKEN_LOCK:
+                    TOKEN_MEMORY.update(data)
+                return data
+        except Exception:
+            pass
+    with TOKEN_LOCK:
+        if TOKEN_MEMORY.get("accessToken"):
+            return dict(TOKEN_MEMORY)
+    # Backward-compatible static token from deployment environment.
+    raw_token = (os.environ.get("ROOTER_TOKEN") or CAPTURED_ROOTER_TOKEN or "").strip()
+    if raw_token:
+        if raw_token.startswith(("{", "%7B", "%7b")):
+            raw_token = _token_from_cookie_value(raw_token) or ""
+        if raw_token:
+            claims = jwt_claims(raw_token)
+            return {"accessToken": raw_token, "refreshToken": None,
+                    "atExp": claims.get("exp"), "rtExp": None,
+                    "tokenType": "Bearer", "savedAt": None}
+    return {}
+
+def token_status():
+    data = load_auth_tokens()
+    now = int(time.time())
+    exp = data.get("atExp")
+    if not exp and data.get("accessToken"):
+        exp = jwt_claims(data["accessToken"]).get("exp")
+    remaining = int(exp - now) if isinstance(exp, (int, float)) else None
+    r_exp = data.get("rtExp")
+    return {
+        "configured": bool(data.get("accessToken")),
+        "access_token_expiry": int(exp) if exp else None,
+        "access_token_expires_in_seconds": remaining,
+        "access_token_valid": (remaining > 0) if remaining is not None else None,
+        "refresh_token_expiry": int(r_exp) if r_exp else None,
+        "refresh_token_expires_in_seconds": int(r_exp-now) if r_exp else None,
+        "refresh_token_available": bool(data.get("refreshToken")),
+        "persistent_store": bool(UPSTASH_URL and UPSTASH_TOKEN),
+    }
+
+def admin_authorized():
+    supplied = request.headers.get("X-Admin-Key") or request.args.get("key") or ""
+    return bool(TOKEN_ADMIN_KEY) and supplied == TOKEN_ADMIN_KEY
+
+def maybe_refresh_account_token():
+    data = load_auth_tokens()
+    token = data.get("accessToken")
+    if not token:
+        return None
+    exp = data.get("atExp") or jwt_claims(token).get("exp")
+    # Refresh only when near expiry and only if operator configures the
+    # provider's verified refresh URL. No undocumented endpoint is assumed.
+    if not exp or exp - time.time() > 180:
+        return token
+    refresh_url = os.environ.get("ROOTER_REFRESH_URL", "").strip()
+    refresh_token = data.get("refreshToken")
+    if not (refresh_url and refresh_token):
+        return token if exp > time.time() else None
+    try:
+        template = os.environ.get("ROOTER_REFRESH_PAYLOAD", '{"refreshToken":"{refreshToken}"}')
+        payload = json.loads(template.replace("{refreshToken}", refresh_token))
+        headers = {"Content-Type": "application/json"}
+        if ROOTER_AUTHORIZATION:
+            headers["Authorization"] = ROOTER_AUTHORIZATION
+        r = requests.post(refresh_url, json=payload, headers=headers, timeout=12)
+        r.raise_for_status()
+        fresh = r.json()
+        if fresh.get("accessToken"):
+            merged = dict(data)
+            merged.update(fresh)
+            save_auth_tokens(merged)
+            return fresh["accessToken"]
+    except Exception as exc:
+        log.warning("Configured token refresh failed: %s", type(exc).__name__)
+    return token if exp > time.time() else None
+DEVICE_ID = os.environ.get("DEVICE_ID") or CAPTURED_DEVICE_ID or str(uuid.uuid1())
 
 UA = ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/157.0.0.0 Mobile Safari/537.36")
@@ -193,21 +320,13 @@ def get_guest_token(trace, force=False):
 
 
 def get_account_token(trace):
-    """Optional fallback: logged-in account ka token, sirf env var se."""
-    raw = (os.environ.get("ROOTER_TOKEN") or "").strip()
+    """Use OTP-managed token or deployment-configured ROOTER_TOKEN."""
+    raw = maybe_refresh_account_token()
     if not raw:
-        return None
-    if raw.startswith(("{", "%7B", "%7b")):
-        raw = _token_from_cookie_value(raw) or ""
-    if not raw:
-        trace.add("account.token", False, error="ROOTER_TOKEN parse nahi hua")
+        trace.add("account.token", False, error="Account token missing or expired")
         return None
     info = jwt_info(raw)
     trace.add("account.token", True, token=mask(raw), jwt=info)
-    if isinstance(info.get("exp_in_s"), int) and info["exp_in_s"] <= 0:
-        trace.add("account.expired", False,
-                  error="ROOTER_TOKEN expire ho chuka hai - dobara login karke naya daalo")
-        return None
     return raw
 
 
@@ -239,8 +358,8 @@ def call_validate(uid, token, client_id, label, trace):
         "Origin": ORIGIN,
         "Referer": REFERER,
     }
-    if client_id:
-        headers["x-client-id"] = client_id
+    if client_id or CAPTURED_CLIENT_ID:
+        headers["x-client-id"] = client_id or CAPTURED_CLIENT_ID
     body = {"playerId": uid, "productId": PRODUCT_ID,
             "sellerId": SELLER_ID, "variationId": VARIATION_ID}
 
@@ -418,7 +537,8 @@ def debug_endpoint():
             "vercel": bool(os.environ.get("VERCEL")),
             "vercel_region": os.environ.get("VERCEL_REGION"),
             "requests": requests.__version__,
-            "account_fallback_set": bool(os.environ.get("ROOTER_TOKEN")),
+            "account_fallback_set": bool(load_auth_tokens().get("accessToken")),
+            "token_status": token_status(),
             "device_id_fixed": bool(os.environ.get("DEVICE_ID")),
         },
         "cache": {
@@ -432,6 +552,95 @@ def debug_endpoint():
         ],
     }), 200
 
+
+
+@app.route("/token", methods=["GET"])
+def token_page():
+    # UI never prints or returns the stored token.
+    return """<!doctype html><html><head><meta name=viewport content='width=device-width,initial-scale=1'>
+    <title>BGMI Token Manager</title><style>
+    body{font:16px Arial;background:#10131b;color:#eee;max-width:520px;margin:35px auto;padding:18px}
+    input,button{box-sizing:border-box;width:100%;padding:13px;margin:8px 0;border-radius:8px;border:1px solid #394052;background:#1b2230;color:#fff}
+    button{background:#2878e8;border:0;font-weight:bold}pre{white-space:pre-wrap;background:#1b2230;padding:12px;border-radius:8px}
+    </style></head><body><h2>BGMI Account Token Manager</h2>
+    <p>Admin key, mobile number aur OTP enter karke token update karein.</p>
+    <input id=k type=password placeholder='Admin key'>
+    <input id=n placeholder='Mobile number (10 digits)' inputmode=numeric>
+    <button onclick='sendOtp()'>Send OTP</button>
+    <input id=o placeholder='OTP' inputmode=numeric>
+    <input id=t placeholder='OTP transaction ID (auto-filled)'>
+    <button onclick='verifyOtp()'>Verify OTP & Save Token</button>
+    <button onclick='status()'>Check Token Status</button><pre id=r>Ready</pre>
+    <script>
+    async function call(path,body){let key=document.getElementById('k').value;
+      let r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Key':key},body:JSON.stringify(body||{})});
+      let j=await r.json();document.getElementById('r').textContent=JSON.stringify(j,null,2);return j;}
+    async function sendOtp(){let n=document.getElementById('n').value.replace(/\\D/g,'');
+      let j=await call('/auth/request-otp',{mobile:n});if(j.otpTxnId)document.getElementById('t').value=j.otpTxnId;}
+    async function verifyOtp(){await call('/auth/verify-otp',{mobile:document.getElementById('n').value.replace(/\\D/g,''),otp:document.getElementById('o').value,otpTxnId:document.getElementById('t').value});}
+    async function status(){let key=document.getElementById('k').value;let r=await fetch('/auth/status',{headers:{'X-Admin-Key':key}});document.getElementById('r').textContent=JSON.stringify(await r.json(),null,2);}
+    </script></body></html>"""
+
+@app.route("/auth/request-otp", methods=["POST"])
+def request_otp():
+    if not admin_authorized():
+        return jsonify({"success": False, "error": "Admin authorization required"}), 401
+    if not ROOTER_AUTHORIZATION or not ROOTER_SMS_TOKEN:
+        return jsonify({"success": False, "error": "Deployment env mein ROOTER_AUTHORIZATION aur ROOTER_SMS_TOKEN configure karein"}), 503
+    body = request.get_json(silent=True) or {}
+    mobile = re.sub(r"\D", "", str(body.get("mobile", "")))
+    if len(mobile) != 10:
+        return jsonify({"success": False, "error": "10-digit Indian mobile number required"}), 400
+    try:
+        r = requests.post("https://auth.rooter.io/auth/otp",
+            headers={"Authorization": ROOTER_AUTHORIZATION, "Content-Type": "application/json",
+                     "Origin": ORIGIN, "Referer": REFERER, "User-Agent": UA},
+            json={"countryCode": "IN", "mobile": "+91" + mobile, "smsToken": ROOTER_SMS_TOKEN},
+            timeout=15)
+        try: data = r.json()
+        except Exception: data = {"message": snippet(r.text)}
+        if r.status_code != 200 or not data.get("otpTxnId"):
+            return jsonify({"success": False, "upstream_status": r.status_code, "response": data}), 502
+        return jsonify({"success": True, "message": "OTP request sent", "otpTxnId": str(data["otpTxnId"])})
+    except requests.RequestException as exc:
+        return jsonify({"success": False, "error": f"OTP service connection failed: {type(exc).__name__}"}), 502
+
+@app.route("/auth/verify-otp", methods=["POST"])
+def verify_otp():
+    if not admin_authorized():
+        return jsonify({"success": False, "error": "Admin authorization required"}), 401
+    if not ROOTER_AUTHORIZATION:
+        return jsonify({"success": False, "error": "ROOTER_AUTHORIZATION configure nahi hai"}), 503
+    body = request.get_json(silent=True) or {}
+    mobile = re.sub(r"\D", "", str(body.get("mobile", "")))
+    otp = re.sub(r"\D", "", str(body.get("otp", "")))
+    txn = str(body.get("otpTxnId", "")).strip()
+    if len(mobile) != 10 or not (4 <= len(otp) <= 8) or not txn:
+        return jsonify({"success": False, "error": "Valid mobile, OTP and otpTxnId required"}), 400
+    payload = {"countryCode": "IN", "locale": "en", "mobile": "+91" + mobile,
+               "otp": otp, "otpTxnId": int(txn) if txn.isdigit() else txn, "pushId": "webPushId",
+               "thirdPartyCampaign": json.dumps({"campaign":"","source":"google-play","medium":"organic"})}
+    try:
+        r = requests.post("https://auth.rooter.io/auth/login",
+            headers={"Authorization": ROOTER_AUTHORIZATION, "Content-Type": "application/json",
+                     "Origin": ORIGIN, "Referer": REFERER, "User-Agent": UA},
+            json=payload, timeout=15)
+        try: data = r.json()
+        except Exception: data = {"message": snippet(r.text)}
+        if r.status_code != 200 or not data.get("accessToken"):
+            return jsonify({"success": False, "upstream_status": r.status_code, "response": data}), 401
+        saved = save_auth_tokens(data)
+        return jsonify({"success": True, "message": "Account token updated",
+            "token_expiry": token_status(), "refresh_token_saved": bool(saved.get("refreshToken")),
+            "storage": "Upstash Redis" if UPSTASH_URL and UPSTASH_TOKEN else "temporary instance memory"})
+    except requests.RequestException as exc:
+        return jsonify({"success": False, "error": f"Login service connection failed: {type(exc).__name__}"}), 502
+
+@app.route("/auth/status", methods=["GET"])
+def auth_status():
+    if not admin_authorized():
+        return jsonify({"success": False, "error": "Admin authorization required"}), 401
+    return jsonify({"success": True, "token": token_status()})
 
 @app.errorhandler(Exception)
 def handle_exception(e):
