@@ -68,7 +68,6 @@ CAPTURED_DEVICE_ID = '477ab490-f006-11f1-8564-13f4587c9f6f'
 
 DEBUG_KEY = os.environ.get("DEBUG_KEY")
 
-TOKEN_ADMIN_KEY = os.environ.get("TOKEN_ADMIN_KEY", "")
 ROOTER_AUTHORIZATION = os.environ.get("ROOTER_AUTHORIZATION", "").strip()
 ROOTER_SMS_TOKEN = os.environ.get("ROOTER_SMS_TOKEN", "").strip()
 UPSTASH_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
@@ -150,10 +149,6 @@ def token_status():
         "refresh_token_available": bool(data.get("refreshToken")),
         "persistent_store": bool(UPSTASH_URL and UPSTASH_TOKEN),
     }
-
-def admin_authorized():
-    supplied = request.headers.get("X-Admin-Key") or request.args.get("key") or ""
-    return bool(TOKEN_ADMIN_KEY) and supplied == TOKEN_ADMIN_KEY
 
 def maybe_refresh_account_token():
     data = load_auth_tokens()
@@ -459,7 +454,7 @@ def get_player_info(uid, trace, use_cache=True):
         "error": "Username fetch nahi ho paya",
         "reason": fail.get("error") if fail else "unknown",
         "failed_step": fail["step"] if fail else None,
-        "hint": "Debug ke liye &debug=1&key=<DEBUG_KEY> lagao",
+        "hint": "Debug endpoint disabled unless DEBUG_KEY is configured.",
     }, 502
 
 
@@ -556,15 +551,15 @@ def debug_endpoint():
 
 @app.route("/token", methods=["GET"])
 def token_page():
-    # UI never prints or returns the stored token.
+    # Public UI: no admin-key prompt. Protect deployment with Vercel access
+    # protection if this endpoint must not be reachable by the public.
     return """<!doctype html><html><head><meta name=viewport content='width=device-width,initial-scale=1'>
     <title>BGMI Token Manager</title><style>
     body{font:16px Arial;background:#10131b;color:#eee;max-width:520px;margin:35px auto;padding:18px}
     input,button{box-sizing:border-box;width:100%;padding:13px;margin:8px 0;border-radius:8px;border:1px solid #394052;background:#1b2230;color:#fff}
     button{background:#2878e8;border:0;font-weight:bold}pre{white-space:pre-wrap;background:#1b2230;padding:12px;border-radius:8px}
     </style></head><body><h2>BGMI Account Token Manager</h2>
-    <p>Admin key, mobile number aur OTP enter karke token update karein.</p>
-    <input id=k type=password placeholder='Admin key'>
+    <p>Mobile number aur OTP enter karke account token update karein.</p>
     <input id=n placeholder='Mobile number (10 digits)' inputmode=numeric>
     <button onclick='sendOtp()'>Send OTP</button>
     <input id=o placeholder='OTP' inputmode=numeric>
@@ -572,19 +567,16 @@ def token_page():
     <button onclick='verifyOtp()'>Verify OTP & Save Token</button>
     <button onclick='status()'>Check Token Status</button><pre id=r>Ready</pre>
     <script>
-    async function call(path,body){let key=document.getElementById('k').value;
-      let r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Key':key},body:JSON.stringify(body||{})});
+    async function call(path,body){let r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
       let j=await r.json();document.getElementById('r').textContent=JSON.stringify(j,null,2);return j;}
     async function sendOtp(){let n=document.getElementById('n').value.replace(/\\D/g,'');
       let j=await call('/auth/request-otp',{mobile:n});if(j.otpTxnId)document.getElementById('t').value=j.otpTxnId;}
     async function verifyOtp(){await call('/auth/verify-otp',{mobile:document.getElementById('n').value.replace(/\\D/g,''),otp:document.getElementById('o').value,otpTxnId:document.getElementById('t').value});}
-    async function status(){let key=document.getElementById('k').value;let r=await fetch('/auth/status',{headers:{'X-Admin-Key':key}});document.getElementById('r').textContent=JSON.stringify(await r.json(),null,2);}
+    async function status(){let r=await fetch('/auth/status');document.getElementById('r').textContent=JSON.stringify(await r.json(),null,2);}
     </script></body></html>"""
 
 @app.route("/auth/request-otp", methods=["POST"])
 def request_otp():
-    if not admin_authorized():
-        return jsonify({"success": False, "error": "Admin authorization required"}), 401
     if not ROOTER_AUTHORIZATION or not ROOTER_SMS_TOKEN:
         return jsonify({"success": False, "error": "Deployment env mein ROOTER_AUTHORIZATION aur ROOTER_SMS_TOKEN configure karein"}), 503
     body = request.get_json(silent=True) or {}
@@ -607,8 +599,6 @@ def request_otp():
 
 @app.route("/auth/verify-otp", methods=["POST"])
 def verify_otp():
-    if not admin_authorized():
-        return jsonify({"success": False, "error": "Admin authorization required"}), 401
     if not ROOTER_AUTHORIZATION:
         return jsonify({"success": False, "error": "ROOTER_AUTHORIZATION configure nahi hai"}), 503
     body = request.get_json(silent=True) or {}
@@ -638,8 +628,6 @@ def verify_otp():
 
 @app.route("/auth/status", methods=["GET"])
 def auth_status():
-    if not admin_authorized():
-        return jsonify({"success": False, "error": "Admin authorization required"}), 401
     return jsonify({"success": True, "token": token_status()})
 
 @app.errorhandler(Exception)
